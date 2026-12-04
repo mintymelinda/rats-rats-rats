@@ -32,6 +32,7 @@ test("one Twitch chat message reaches the browser scheduler as every mapped GIF 
   const webSockets = new WebSocketServer({ server });
   const spawned = [];
   const completions = [];
+  const readiness = [];
   const timers = [];
   const scheduler = createGifScheduler({
     setTimer(callback, delay) {
@@ -39,9 +40,10 @@ test("one Twitch chat message reaches the browser scheduler as every mapped GIF 
       timers.push(timer);
       return timer;
     },
-    spawnRegularGif(gif, complete) {
+    spawnRegularGif(gif, complete, onSpawnReady) {
       spawned.push(gif.keyword);
       completions.push(complete);
+      readiness.push(onSpawnReady);
     },
     spawnMoonwalkGif() {
       assert.fail("This input should not start a MOONRAT stage");
@@ -78,15 +80,19 @@ test("one Twitch chat message reaches the browser scheduler as every mapped GIF 
 
   await allReceived;
   assert.deepEqual(spawned, ["mindyfRatSnes"]);
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].delay, 500);
+  assert.equal(timers.length, 0);
 
+  readiness[0](500);
+  assert.equal(timers[0].delay, 500);
   timers[0].callback();
   assert.deepEqual(spawned, ["mindyfRatSnes", "mindyfRatNes"]);
-  assert.equal(timers[1].delay, 500);
 
+  readiness[1](500);
+  assert.equal(timers[1].delay, 500);
   timers[1].callback();
   assert.deepEqual(spawned, ["mindyfRatSnes", "mindyfRatNes", "mindyfRatDos"]);
+
+  readiness[2](500);
   assert.equal(timers[2].delay, 500);
 
   assert.equal(scheduler.activeRegularCount, 3);
