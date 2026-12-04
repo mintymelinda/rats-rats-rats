@@ -95,3 +95,102 @@ test("one Twitch chat message reaches the browser scheduler as every mapped GIF 
   completions[2]();
   assert.equal(scheduler.activeRegularCount, 0);
 });
+
+
+test("eight identical cow emotes resume in FIFO order after a fifth-position MOONCOW", async () => {
+  const mapping = {
+    keyword: "mindyfCow",
+    normalizedKeyword: "mindyfcow",
+    path: "/assets/cow.gif",
+    exists: true,
+    durationMs: 8000,
+    scale: 2,
+    yOffsetPx: 0,
+    flip: false,
+    moonratText: "MOONCOW",
+  };
+  const rolls = [0.5, 0.5, 0.5, 0.5, 0, 0.5, 0.5, 0.5];
+  let rollIndex = 0;
+  const events = await resolveChatSpawnEvents({
+    message: "mindyfCow ".repeat(8).trim(),
+    tags: { emotes: "" },
+    username: "viewer",
+    mappings: [mapping],
+    emoteRegistry: { get: () => null, resolve: async () => null },
+    queueIntervalMs: 500,
+    random: () => rolls[rollIndex++],
+  });
+
+  assert.equal(events.length, 8);
+  assert.deepEqual(events.map((event) => event.moonwalk), [
+    false, false, false, false, true, false, false, false,
+  ]);
+  assert.equal(rollIndex, 8);
+
+  const calls = [];
+  const timers = [];
+  const regularCompletions = [];
+  const regularReady = [];
+  const moonratCompletions = [];
+  const scheduler = createGifScheduler({
+    setTimer(callback, delay) {
+      const timer = { callback, delay };
+      timers.push(timer);
+      return timer;
+    },
+    spawnRegularGif(gif, onDisplayComplete, onSpawnReady) {
+      calls.push(`regular:${regularCompletions.length + 1}`);
+      regularCompletions.push(onDisplayComplete);
+      regularReady.push(onSpawnReady);
+      assert.equal(gif.keyword, "mindyfCow");
+    },
+    spawnMoonwalkGif(gif, onDisplayComplete) {
+      calls.push(`moonrat:${gif.keyword}`);
+      moonratCompletions.push(onDisplayComplete);
+      assert.equal(gif.moonratText, "MOONCOW");
+    },
+  });
+
+  // A burst from one chat message must start one regular GIF, then wait for
+  // its load/measurement callback before arming the next measured interval.
+  for (const event of events) scheduler.enqueue(event);
+  assert.deepEqual(calls, ["regular:1"]);
+  assert.equal(scheduler.queuedCount, 7);
+
+  // Start cows one through four at the measured cadence. The fifth event is
+  // the MOONCOW barrier and must wait for those four traversals to complete.
+  for (let index = 0; index < 4; index += 1) {
+    regularReady[index](500);
+    assert.equal(timers[index].delay, 500);
+    timers[index].callback();
+  }
+  assert.deepEqual(calls, ["regular:1", "regular:2", "regular:3", "regular:4"]);
+  assert.equal(scheduler.queuedCount, 4);
+  assert.equal(scheduler.activeRegularCount, 4);
+
+  for (const complete of regularCompletions.slice(0, 4)) complete();
+  assert.deepEqual(calls, [
+    "regular:1", "regular:2", "regular:3", "regular:4", "moonrat:mindyfCow",
+  ]);
+  assert.equal(scheduler.moonratStageActive, true);
+  assert.equal(scheduler.queuedCount, 3);
+
+  // Once the MOONCOW has completed its exclusive traversal, all three
+  // remaining cows must resume in their original order.
+  moonratCompletions[0]();
+  assert.equal(calls.at(-1), "regular:5");
+  for (let index = 4; index < 7; index += 1) {
+    regularReady[index](500);
+    timers[index].callback();
+  }
+
+  assert.deepEqual(calls, [
+    "regular:1", "regular:2", "regular:3", "regular:4", "moonrat:mindyfCow",
+    "regular:5", "regular:6", "regular:7",
+  ]);
+  assert.equal(scheduler.queuedCount, 0);
+  assert.equal(scheduler.moonratStageActive, false);
+
+  for (const complete of regularCompletions.slice(4)) complete();
+  assert.equal(scheduler.activeRegularCount, 0);
+});
