@@ -75,6 +75,9 @@ test("a MOONRAT waits for every earlier regular GIF, then blocks later GIFs", ()
   assert.deepEqual(calls.filter((call) => call.startsWith("regular:")), [
     "regular:rat-1", "regular:rat-2", "regular:rat-3", "regular:rat-4",
   ]);
+  // The fourth GIF also needs its load/measurement callback before completion.
+  regularReady[3](500);
+  runTimer(timers[3]);
 
   regularCompletions[0]();
   regularCompletions[1]();
