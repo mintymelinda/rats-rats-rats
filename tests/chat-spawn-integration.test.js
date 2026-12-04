@@ -103,7 +103,7 @@ test("one Twitch chat message reaches the browser scheduler as every mapped GIF 
 });
 
 
-test("eight identical cows survive a natural MOON chance at every possible position", async () => {
+test("arbitrary repeated-cow burst lengths preserve every occurrence across MOON interruptions", async () => {
   const mapping = {
     keyword: "mindyfCow",
     normalizedKeyword: "mindyfcow",
@@ -116,13 +116,14 @@ test("eight identical cows survive a natural MOON chance at every possible posit
     moonratText: "MOONCOW",
   };
 
-  // The chance is rolled independently per occurrence. Exercise every possible
-  // single-trigger position, rather than treating any ordinal as special.
-  for (let moonIndex = 0; moonIndex < 8; moonIndex += 1) {
-    const rolls = Array.from({ length: 8 }, (_, index) => index === moonIndex ? 0 : 0.5);
+  async function assertBurstSurvivesMoonPositions(cowCount, moonPositions) {
+    const rolls = Array.from(
+      { length: cowCount },
+      (_, index) => moonPositions.has(index) ? 0 : 0.5,
+    );
     let rollIndex = 0;
     const events = await resolveChatSpawnEvents({
-      message: "mindyfCow ".repeat(8).trim(),
+      message: "mindyfCow ".repeat(cowCount).trim(),
       tags: { emotes: "" },
       username: "viewer",
       mappings: [mapping],
@@ -131,31 +132,31 @@ test("eight identical cows survive a natural MOON chance at every possible posit
       random: () => rolls[rollIndex++],
     });
 
-    assert.equal(events.length, 8, `all events emitted with MOON at position ${moonIndex + 1}`);
-    assert.deepEqual(events.map((event) => event.moonwalk),
+    assert.equal(events.length, cowCount, `all ${cowCount} spawn events must be generated`);
+    assert.deepEqual(
+      events.map((event) => event.moonwalk),
       rolls.map((roll) => roll < 0.01),
-      `independent chance flags retained at position ${moonIndex + 1}`);
-    assert.equal(rollIndex, 8);
+      `one independent chance per occurrence for a burst of ${cowCount}`,
+    );
+    assert.equal(rollIndex, cowCount);
 
     const calls = [];
     const timers = [];
-    const regularCompletions = [];
-    const regularReady = [];
-    const moonratCompletions = [];
+    const regulars = [];
+    const moons = [];
     const scheduler = createGifScheduler({
       setTimer(callback, delay) {
         const timer = { callback, delay };
         timers.push(timer);
         return timer;
       },
-      spawnRegularGif(gif, onDisplayComplete, onSpawnReady) {
+      spawnRegularGif(gif, complete, ready) {
         calls.push(`cow:${gif.testOccurrence}`);
-        regularCompletions.push(onDisplayComplete);
-        regularReady.push(onSpawnReady);
+        regulars.push({ complete, ready, occurrence: gif.testOccurrence, completed: false });
       },
-      spawnMoonwalkGif(gif, onDisplayComplete) {
+      spawnMoonwalkGif(gif, complete) {
         calls.push(`moon:${gif.testOccurrence}`);
-        moonratCompletions.push(onDisplayComplete);
+        moons.push({ complete, occurrence: gif.testOccurrence });
         assert.equal(gif.moonratText, "MOONCOW");
       },
     });
@@ -164,135 +165,69 @@ test("eight identical cows survive a natural MOON chance at every possible posit
       scheduler.enqueue({ ...event, testOccurrence: index });
     }
 
-    // Drive the regular cows before MOON using the real load -> spacing timer
-    // lifecycle. The MOON event stays in its FIFO position behind them.
-    for (let index = 0; index < moonIndex; index += 1) {
-      assert.equal(regularReady.length, index + 1);
-      regularReady[index](500);
-      assert.equal(timers[index].delay, 500);
-      timers[index].callback();
+    let regularTimerIndex = 0;
+    let moonIndex = 0;
+    let completedRegularCount = 0;
+
+    for (let occurrence = 0; occurrence < cowCount; occurrence += 1) {
+      if (moonPositions.has(occurrence)) {
+        // A MOON at the head of the queue waits until every preceding regular
+        // cow finishes. Finish that segment; its last completion starts MOON.
+        for (let index = completedRegularCount; index < regulars.length; index += 1) {
+          regulars[index].complete();
+          regulars[index].completed = true;
+        }
+        completedRegularCount = regulars.length;
+
+        assert.ok(moons[moonIndex], `MOON at occurrence ${occurrence} must start`);
+        assert.equal(moons[moonIndex].occurrence, occurrence);
+        assert.equal(scheduler.moonratStageActive, true);
+        moons[moonIndex].complete();
+        moonIndex += 1;
+      } else {
+        // Each regular cow must load, establish measured spacing, and let the
+        // cadence timer release exactly the next FIFO item.
+        const regular = regulars.find((entry) => entry.occurrence === occurrence);
+        assert.ok(regular, `regular cow at occurrence ${occurrence} must start`);
+        regular.ready(500);
+        assert.equal(timers[regularTimerIndex].delay, 500);
+        timers[regularTimerIndex].callback();
+        regularTimerIndex += 1;
+      }
     }
 
-    for (const complete of regularCompletions.slice(0, moonIndex)) complete();
-    assert.deepEqual(calls.slice(0, moonIndex), 
-      Array.from({ length: moonIndex }, (_, index) => `cow:${index}`));
-    assert.deepEqual(calls[moonIndex], `moon:${moonIndex}`);
-    assert.equal(scheduler.moonratStageActive, true);
-
-    // The remaining cows must resume immediately after the MOON animation.
-    moonratCompletions[0]();
-    const followingCount = 7 - moonIndex;
-    for (let index = 0; index < followingCount; index += 1) {
-      const occurrence = moonIndex + 1 + index;
-      assert.equal(calls.at(-1), `cow:${occurrence}`);
-      regularReady[moonIndex + index](500);
-      const timer = timers[moonIndex + index];
-      assert.equal(timer.delay, 500);
-      timer.callback();
+    // Any regular cows after the final MOON have also been spawned in FIFO order.
+    for (let index = completedRegularCount; index < regulars.length; index += 1) {
+      regulars[index].complete();
+      regulars[index].completed = true;
     }
 
-    assert.deepEqual(calls, [
-      ...Array.from({ length: moonIndex }, (_, index) => `cow:${index}`),
-      `moon:${moonIndex}`,
-      ...Array.from({ length: 7 - moonIndex }, (_, index) => `cow:${moonIndex + index + 1}`),
-    ]);
+    const expectedCalls = events.map((event, index) => (
+      event.moonwalk ? `moon:${index}` : `cow:${index}`
+    ));
+    assert.deepEqual(calls, expectedCalls, `all ${cowCount} occurrences retain FIFO order`);
+    assert.equal(moons.length, moonPositions.size);
     assert.equal(scheduler.queuedCount, 0);
-    assert.equal(scheduler.moonratStageActive, false);
-
-    for (const complete of regularCompletions.slice(moonIndex, 7)) complete();
     assert.equal(scheduler.activeRegularCount, 0);
-  }
-});
-
-
-test("multiple independent MOON rolls in one cow burst preserve every occurrence", async () => {
-  const mapping = {
-    keyword: "mindyfCow",
-    normalizedKeyword: "mindyfcow",
-    path: "/assets/cow.gif",
-    exists: true,
-    durationMs: 8000,
-    scale: 2,
-    yOffsetPx: 0,
-    flip: false,
-    moonratText: "MOONCOW",
-  };
-  const moonPositions = new Set([2, 5]);
-  const rolls = Array.from({ length: 8 }, (_, index) => moonPositions.has(index) ? 0 : 0.5);
-  let rollIndex = 0;
-  const events = await resolveChatSpawnEvents({
-    message: "mindyfCow ".repeat(8).trim(),
-    tags: { emotes: "" },
-    username: "viewer",
-    mappings: [mapping],
-    emoteRegistry: { get: () => null, resolve: async () => null },
-    queueIntervalMs: 500,
-    random: () => rolls[rollIndex++],
-  });
-
-  assert.equal(events.length, 8);
-  assert.deepEqual(events.map((event) => event.moonwalk), rolls.map((roll) => roll < 0.01));
-  assert.equal(rollIndex, 8);
-
-  const calls = [];
-  const timers = [];
-  const regularCompletions = [];
-  const regularReady = [];
-  const moonratCompletions = [];
-  const scheduler = createGifScheduler({
-    setTimer(callback, delay) {
-      const timer = { callback, delay };
-      timers.push(timer);
-      return timer;
-    },
-    spawnRegularGif(gif, complete, ready) {
-      calls.push(`cow:${gif.testOccurrence}`);
-      regularCompletions.push(complete);
-      regularReady.push(ready);
-    },
-    spawnMoonwalkGif(gif, complete) {
-      calls.push(`moon:${gif.testOccurrence}`);
-      moonratCompletions.push(complete);
-      assert.equal(gif.moonratText, "MOONCOW");
-    },
-  });
-
-  for (const [index, event] of events.entries()) {
-    scheduler.enqueue({ ...event, testOccurrence: index });
+    assert.equal(scheduler.moonratStageActive, false);
   }
 
-  // Cows 0 and 1 traverse before the first MOON at position 2.
-  for (let index = 0; index < 2; index += 1) {
-    regularReady[index](500);
-    timers[index].callback();
-  }
-  regularCompletions[0]();
-  regularCompletions[1]();
-  assert.equal(calls.at(-1), "moon:2");
-  moonratCompletions[0]();
+  // Test every possible single MOON position for every burst length from 1
+  // through 32. This validates N as a variable, not a fixed eight-emote case.
+  for (let cowCount = 1; cowCount <= 32; cowCount += 1) {
+    for (let moonPosition = 0; moonPosition < cowCount; moonPosition += 1) {
+      await assertBurstSurvivesMoonPositions(cowCount, new Set([moonPosition]));
+    }
 
-  // Cows 3 and 4 traverse before the second independent MOON at position 5.
-  for (let index = 2; index < 4; index += 1) {
-    regularReady[index](500);
-    timers[index].callback();
+    // Also exercise multiple independent chance wins in the same burst,
+    // including adjacent MOON events and a MOON on the first/last occurrence.
+    const multipleMoonPositions = new Set(
+      Array.from({ length: cowCount }, (_, index) => index).filter(
+        (index) => index === 0 || index === cowCount - 1 || index % 3 === 1,
+      ),
+    );
+    if (multipleMoonPositions.size > 1) {
+      await assertBurstSurvivesMoonPositions(cowCount, multipleMoonPositions);
+    }
   }
-  regularCompletions[2]();
-  regularCompletions[3]();
-  assert.equal(calls.at(-1), "moon:5");
-  moonratCompletions[1]();
-
-  // The final two ordinary cows resume after the second MOON completes.
-  for (let index = 4; index < 6; index += 1) {
-    assert.equal(calls.at(-1), `cow:${index + 2}`);
-    regularReady[index](500);
-    timers[index].callback();
-  }
-
-  assert.deepEqual(calls, [
-    "cow:0", "cow:1", "moon:2", "cow:3", "cow:4", "moon:5", "cow:6", "cow:7",
-  ]);
-  assert.equal(scheduler.queuedCount, 0);
-  assert.equal(scheduler.moonratStageActive, false);
-  for (const complete of regularCompletions) complete();
-  assert.equal(scheduler.activeRegularCount, 0);
 });
