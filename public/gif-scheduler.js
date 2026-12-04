@@ -8,6 +8,7 @@ export function createGifScheduler({
   onMoonratStageChange = () => {},
 }) {
   let regularTimer;
+  let awaitingSpawnReady = false;
   let activeRegularGifs = 0;
   let moonratStageActive = false;
 
@@ -34,7 +35,10 @@ export function createGifScheduler({
   }
 
   function processQueue() {
-    if (moonratStageActive || regularTimer !== undefined || queue.length === 0) return;
+    if (moonratStageActive
+      || awaitingSpawnReady
+      || regularTimer !== undefined
+      || queue.length === 0) return;
 
     const nextGif = queue[0];
     if (nextGif.moonwalk) {
@@ -48,11 +52,13 @@ export function createGifScheduler({
 
     queue.shift();
     activeRegularGifs += 1;
+    awaitingSpawnReady = true;
 
     let spacingScheduled = false;
     const scheduleNext = (spacingMs) => {
       if (spacingScheduled) return;
       spacingScheduled = true;
+      awaitingSpawnReady = false;
       regularTimer = setTimer(() => {
         regularTimer = undefined;
         processQueue();
@@ -61,9 +67,10 @@ export function createGifScheduler({
         : Math.max(0, Number(spacingMs) || 0));
     };
 
-    // The browser calls onSpawnReady after loading the asset and measuring its
-    // rendered width. This spaces starts by screen distance, not an arbitrary
-    // fixed delay, while allowing all earlier GIFs to remain in flight.
+    // Wait for this asset to load (or fail) before allowing another regular
+    // spawn. The readiness callback measures width and arms the next cadence;
+    // without this guard, a burst of WebSocket messages can all spawn before
+    // the first image finishes loading and the measured-spacing timer exists.
     spawnRegularGif(nextGif, regularGifFinished, scheduleNext);
   }
 
